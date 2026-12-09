@@ -1,36 +1,34 @@
 OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(_start)
 
-/* Higher-half layout.  The low .boot image stays identity mapped while
- * paging is enabled; the kernel is linked in the top 2GiB because the
- * 64-bit entry runs there. */
+/* The kernel runs inside the 4GiB direct map: VMA = HIGH_BASE + physical.
+ * Only .boot stays at its physical address for the 32-bit trampoline. */
 HIGH_BASE   = 0xFFFF800000000000;
-KERNEL_BASE = 0xFFFFFFFF80000000;
+KERNEL_BASE = HIGH_BASE;
 STACK_GUARD = HIGH_BASE + 0x100000000;
 STACK_VA    = STACK_GUARD + 0x1000;
 
 SECTIONS
 {
-    /* Multiboot2 header and the 32-bit trampoline load at 1MiB. */
+    /* The 32-bit trampoline, page tables and GDT load at 1MiB. */
     . = 1M;
 
     .boot : ALIGN(4096)
     {
-        KEEP(*(.multiboot))
         *(.boot.text)
         *(.boot.data)
         *(.boot.bss)
     }
 
-    /* Switch the VMA to the kernel half.  Each section below keeps its
-     * physical load address through AT(): LMA = VMA - KERNEL_BASE. */
+    /* Move the VMA into the direct map.  Each section below keeps its
+     * physical load address through AT(): LMA = VMA - HIGH_BASE. */
     . = ALIGN(4096);
     boot_end = .;
     . = boot_end + KERNEL_BASE;
 
     .text : AT(ADDR(.text) - KERNEL_BASE)
     {
-        *(.text .text.*)
+        *(.text .text.* .ltext .ltext.*)
     }
 
     /* Rust string literals and const tables.  These must live in the high
@@ -38,7 +36,7 @@ SECTIONS
      * it is dropped before Rust runs. */
     .rodata : AT(ADDR(.rodata) - KERNEL_BASE) ALIGN(16)
     {
-        *(.rodata .rodata.*)
+        *(.rodata .rodata.* .lrodata .lrodata.*)
     }
 
     .data : AT(ADDR(.data) - KERNEL_BASE) ALIGN(16)
@@ -54,7 +52,7 @@ SECTIONS
         *(COMMON)
 
         /* Stack last and page aligned; the boot trampoline maps these
-         * physical pages behind a 4KiB virtual guard page. */
+         * physical pages behind a 4KiB virtual guard page. 64KiB total. */
         . = ALIGN(4096);
         stack_bottom = .;
         KEEP(*(.kstack))
@@ -67,11 +65,6 @@ SECTIONS
     stack_phys_bottom = stack_bottom - KERNEL_BASE;
     stack_phys_top    = stack_top - KERNEL_BASE;
     stack_top_virt    = STACK_VA + stack_size;
-
-    /* Physical aliases used by the 32-bit entry to stash the Multiboot2
-     * entry registers (EAX/EBX) before paging is enabled. */
-    mbi_magic_phys = mbi_magic - KERNEL_BASE;
-    mbi_base_phys  = mbi_base  - KERNEL_BASE;
 
     ASSERT((stack_bottom & 0xFFF) == 0, "stack_bottom is not page aligned")
     ASSERT((stack_size & 0xFFF) == 0, "stack size is not a page multiple")

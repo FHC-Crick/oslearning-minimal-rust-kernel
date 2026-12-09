@@ -1,4 +1,3 @@
-// src/print.rs
 pub struct Printer;
 pub const COM1_BASE: u16 = 0x3f8;
 
