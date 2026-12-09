@@ -29,15 +29,19 @@ command -v "${PREFIX}as" >/dev/null 2>&1 || PREFIX=
 
 mkdir -p build/boot
 
+# Only the .text section goes into each boot stage. Native binutils on an
+# x86_64 host also emits a .note.gnu.property (CET) section at 0x8000;
+# `objcopy -O binary` would pad the image out to that address and blow the
+# MBR/loader sector budget.
 "${PREFIX}as" --32 src/asm/mbr.asm -o build/boot/mbr.o
 "${PREFIX}ld" -m elf_i386 -Ttext 0x7c00 -e _start \
     -o build/boot/mbr.elf build/boot/mbr.o
-"${PREFIX}objcopy" -O binary build/boot/mbr.elf build/boot/mbr.bin
+"${PREFIX}objcopy" -O binary -j .text build/boot/mbr.elf build/boot/mbr.bin
 
 "${PREFIX}as" --32 src/asm/bl.asm -o build/boot/bl.o
 "${PREFIX}ld" -m elf_i386 -Ttext 0x7e00 -e bl_entry \
     -o build/boot/bl.elf build/boot/bl.o
-"${PREFIX}objcopy" -O binary build/boot/bl.elf build/boot/bl.bin
+"${PREFIX}objcopy" -O binary -j .text build/boot/bl.elf build/boot/bl.bin
 
 "${PREFIX}objcopy" -O binary "$kernel" build/boot/kernel.bin
 
