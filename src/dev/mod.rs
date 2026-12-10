@@ -1,4 +1,3 @@
-// src/dev/mod.rs
 pub unsafe fn inb(port: u16) -> u8 {
     let value: u8;
     unsafe {

@@ -1,8 +1,11 @@
 [build]
 target = "x86_64-unknown-none"
 
+[unstable]
+build-std = ["core", "compiler_builtins"]
+
 [target.x86_64-unknown-none]
-rustflags = ["-C", "relocation-model=static", "-C", "link-arg=-no-pie", "-C", "link-arg=-Tlinker.ld"]
+rustflags = ["-C", "relocation-model=static", "-C", "code-model=large", "-C", "link-arg=-no-pie", "-C", "link-arg=-Tlinker.ld"]
 
 # Add a runner to run QEMU directly.
 runner = ".cargo/runner.sh"

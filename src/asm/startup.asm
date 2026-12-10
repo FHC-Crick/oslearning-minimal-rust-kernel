@@ -1,17 +1,3 @@
-.section .multiboot, "a"
-.align 8
-mb2_header:
-    .long 0xE85250D6               /* magic */
-    .long 0                        /* architecture: i386 */
-    .long mb2_header_end - mb2_header
-    .long -(0xE85250D6 + 0 + (mb2_header_end - mb2_header))
-
-    /* end tag */
-    .short 0
-    .short 0
-    .long 8
-mb2_header_end:
-
 /* ------------------------------------------------------------------ */
 /* 32-bit entry: the whole boot flow in five calls.                    */
 /* ------------------------------------------------------------------ */
@@ -21,12 +7,6 @@ mb2_header_end:
 _start:
     cli
     cld
-
-    /* Multiboot2 leaves EAX = boot magic and EBX = physical address of the
-     * MBI at entry.  Paging is still off here and .data is linked in the
-     * high half, so store through the physical aliases. */
-    mov dword ptr [mbi_magic_phys], eax
-    mov dword ptr [mbi_base_phys], ebx
 
     mov esp, offset stack_phys_top
 
@@ -60,29 +40,25 @@ print_banner_32:
     mov dword ptr [0xb800c], 0x0f2f    /* '/' */
     ret
 
-/* Build the six-page table set:
- *   pml4, pdpt_low    - identity map for the 32-bit trampoline
- *   pdpt_direct       - 4GiB direct map at HIGH_BASE (VGA, page tables)
+/* Build the four-page table set:
+ *   pml4, pdpt_direct - 4GiB direct map at HIGH_BASE (kernel, VGA, tables);
+ *                       pml4[0] aliases the same PDPT as a transient
+ *                       identity map for the 32-bit trampoline
  *   pd_stack, pt_stack- guarded stack mapping right after the direct map
- *   pdpt_kernel       - 2GiB kernel window at KERNEL_BASE
  */
 setup_paging:
-    /* Zero all six pages (BSS is not guaranteed zeroed by GRUB). */
+    /* Zero all four pages (BSS is not zeroed by the bootloader). */
     mov edi, offset pml4
     xor eax, eax
-    mov ecx, (6 * 4096) >> 2
+    mov ecx, (4 * 4096) >> 2
     rep stosd
 
-    /* PML4[0] = PDPT for the trampoline identity map. */
-    mov eax, offset pdpt_low
+    /* PML4[0] = direct-map PDPT, giving the 32-bit trampoline an identity
+     * map. long_mode_entry drops this entry before running Rust. */
+    mov eax, offset pdpt_direct
     or eax, 0x3                    /* present | writable */
     mov dword ptr [pml4], eax
     mov dword ptr [pml4 + 4], 0
-
-    /* Identity-map the first 1GiB with one 1GiB page: enough for the
-     * trampoline code, the GDT and the page tables. */
-    mov dword ptr [pdpt_low], 0x83 /* present | writable | page size */
-    mov dword ptr [pdpt_low + 4], 0
 
     /* PML4[256] = direct-map PDPT: HIGH_BASE + physical 0..4GiB. */
     mov eax, offset pdpt_direct
@@ -127,16 +103,6 @@ setup_paging:
     inc ecx
     cmp edx, ebx
     jb .Lmap_stack
-
-    /* PML4[511] + PDPT[510] = the top 2GiB window for the kernel:
-     * virtual 0xFFFFFFFF80000000 + physical 0..1GiB. */
-    mov eax, offset pdpt_kernel
-    or eax, 0x3
-    mov dword ptr [pml4 + 511 * 8], eax
-    mov dword ptr [pml4 + 511 * 8 + 4], 0
-
-    mov dword ptr [pdpt_kernel + 510 * 8], 0x83
-    mov dword ptr [pdpt_kernel + 510 * 8 + 4], 0
     ret
 
 /* Load the GDT, enable PAE and LME, point CR3 at the PML4 and set CR0.PG.
@@ -158,7 +124,7 @@ enable_64bit_mode:
     mov eax, offset pml4
     mov cr3, eax
 
-    /* Setting PG turns LME into LMA; PE is already set by GRUB. */
+    /* Setting PG turns LME into LMA; PE is already set by the loader. */
     mov eax, cr0
     or eax, 0x80000001             /* PG | PE */
     mov cr0, eax
@@ -169,12 +135,15 @@ enable_64bit_mode:
 /* ------------------------------------------------------------------ */
 .code64
 long_mode_trampoline:
-    mov rax, offset long_mode_entry
+    /* movabs rax, long_mode_entry: the direct-map address does not fit a
+     * sign-extended 32-bit immediate. */
+    .byte 0x48, 0xb8
+    .quad long_mode_entry
     jmp rax
 
 .section .text, "ax"
 long_mode_entry:
-    /* Switch to the guarded high-half stack before the identity map goes
+    /* Switch to the guarded stack before the transient identity map goes
      * away; the low physical stack below would no longer be mapped. */
     mov rsp, qword ptr [rip + stack_top_virt_ptr]
 
@@ -190,10 +159,7 @@ long_mode_entry:
     lea rsi, [rip + enter_rust_msg]
     call serial_puts
 
-    /* void start_rust_kernel(usize magic, usize mbi_base) */
-    mov edi, [mbi_magic]
-    mov rsi, [mbi_base]
-    call start_rust_kernel
+    call main
 
     /* Reaching this point means Rust returned normally. */
     lea rsi, [rip + return_from_rust_msg]
@@ -310,18 +276,10 @@ some_msg:
     .asciz "Hello world from serial!\r\n"
 
 enter_rust_msg:
-    .asciz "Entering `start_rust_kernel()` ...\r\n"
+    .asciz "Entering `main()` ...\r\n"
 
 return_from_rust_msg:
     .asciz "Entering Rust and return successfully, halting.\r\n"
-
-.global mbi_magic
-mbi_magic:
-    .quad 0
-.global mbi_base
-mbi_base:
-    .quad 0
-
 
 /* The 64-bit entry cannot load stack_top_virt as an immediate because it
  * does not fit in a sign-extended 32-bit move; read it from memory. */
@@ -329,12 +287,10 @@ mbi_base:
 stack_top_virt_ptr:
     .quad stack_top_virt
 
-/* Six page-table pages, contiguous and page aligned. */
+/* Four page-table pages, contiguous and page aligned. */
 .section .boot.bss, "aw", @nobits
 .align 4096
 pml4:
-    .skip 4096
-pdpt_low:
     .skip 4096
 pdpt_direct:
     .skip 4096
@@ -342,14 +298,12 @@ pd_stack:
     .skip 4096
 pt_stack:
     .skip 4096
-pdpt_kernel:
-    .skip 4096
 
 
 /* The kernel stack behind a guard page; the linker wraps this section with
  * stack_bottom/stack_top and computes its physical and virtual aliases. */
 .section .kstack, "aw", @nobits
 .align 16
-    .skip 16384
+    .skip 65536
 
 .section .note.GNU-stack, "", @progbits
