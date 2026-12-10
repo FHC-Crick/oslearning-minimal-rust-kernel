@@ -1,10 +1,10 @@
 # OSLearning Minimal Rust Kernel
 
-一个用于学习 x86_64 裸机启动的极简 Rust 内核：由自带的 MBR + 二级 loader 以 BIOS 方式引导（不依赖 GRUB），从 32 位保护模式切换到 64 位长模式，建立自己的页表进入高半区，然后在串口和 VGA 上输出信息并挂起。
+一个用于学习 x86_64 裸机启动的极简 Rust 内核：由自带的 MBR + 二级 loader 引导（不依赖 GRUB），loader 在 32 位保护模式下通过 ATA PIO 直接把内核读入内存，再切换到 64 位长模式，建立自己的页表进入高半区，然后在串口和 VGA 上输出信息并挂起。
 
 ## 当前功能
 
-- 自建两级引导：MBR 读入二级 loader，loader 加载内核并跳转，构建原始磁盘映像
+- 自建两级引导：MBR 读入二级 loader，loader 在 32 位保护模式下用 ATA PIO 把内核直接读到 `0x100000`，构建原始磁盘映像
 - 32 位入口 → 开启 PAE/LME → 进入 64 位长模式
 - 自建 4 页页表：
   - `0xFFFF800000000000` 起 4GiB direct map，内核 `.text/.rodata/.data/.bss` 也链接在这段映射里
@@ -38,7 +38,7 @@ VGA 文本模式前两行：
 
 - nightly Rust（`build-std` 是 unstable 特性）
 - `x86_64-unknown-none` target、`rust-src` component
-- QEMU
+- QEMU（runner 用 `-drive if=ide`，内核由 loader 从 ATA 主通道主盘读取）
 - 能汇编 16/32 位 GAS Intel 语法的 binutils：macOS/ARM 等用 `x86_64-elf-as/ld/objcopy`；x86_64 主机可直接用系统自带 `as/ld/objcopy`。runner 默认先找 `x86_64-elf-*`，找不到就用无前缀工具，也可用 `PREFIX=<前缀>` 覆盖
 
 Debian/Ubuntu 下可以这样安装：
@@ -61,7 +61,7 @@ cargo run              # 构建磁盘映像并启动 QEMU，串口输出到当�
 cargo run --release
 ```
 
-`cargo run` 的 runner 会汇编 `src/asm/mbr.asm` 和 `src/asm/bl.asm`，把内核 ELF 转成扁平二进制，按扇区拼成 `build/oslearning.img`（LBA0 = MBR，LBA1-4 = loader，LBA5 起 = 内核），然后启动 QEMU，等价于：
+`cargo run` 的 runner 会汇编 `src/asm/mbr.asm` 和 `src/asm/bl.asm`，把内核 ELF 转成扁平二进制，按扇区拼成 `build/oslearning.img`（LBA0 = MBR，LBA1-4 = loader，LBA5 起 = 内核）。内核扇区数由实际二进制大小自动算出并传给 loader，没有固定预算。然后启动 QEMU，等价于：
 
 ```sh
 qemu-system-x86_64 -m 512 -serial mon:stdio -vga std \
@@ -77,7 +77,7 @@ cargo run -- -display none
 ## 启动流程
 
 1. BIOS 把 MBR 载入 `0x7c00`；`mbr.asm` 用 INT 13h LBA 扩展把 `bl.asm`（4 个扇区）读到 `0x7e00` 并跳转。
-2. `bl.asm` 清屏画 "BL"，开 A20，把内核读入 `0x10000`（BIOS 读盘无法可靠直达 1MiB），进入 32 位保护模式后拷贝到 `0x100000` 并跳转。
+2. `bl.asm` 清屏画 "BL"，开 A20，进入 32 位保护模式，然后用 ATA PIO（主通道 `0x1F0`、28 位 LBA、轮询）把内核逐扇区直接读到 `0x100000` 并跳转。
 3. `src/asm/startup.asm` 的 32 位入口切换临时栈，清屏并画第一行 banner。
 4. 在 `.boot.bss` 中构建页表：direct map（`PML4[0]` 临时复用它的 PDPT 作为 identity map）和带 guard page 的栈。
 5. 加载 GDT，打开 PAE、`EFER.LME` 和 `CR0.PG`，然后远跳转到低地址的 64 位 trampoline。
@@ -116,7 +116,7 @@ cargo run -- -display none
     ├── dev/mod.rs       # inb/outb
     └── asm/
         ├── mbr.asm      # MBR：读入二级 loader 并跳转
-        ├── bl.asm       # loader：加载内核到 0x100000 并进入 32 位模式
+        ├── bl.asm       # loader：进入 32 位模式，用 ATA PIO 读内核到 0x100000
         └── startup.asm  # 32/64 位入口、页表、GDT、串口
 ```
 
@@ -144,9 +144,9 @@ screendump /tmp/vga.ppm
 - 当前没有安装 IDT，`cli` 后也不处理中断，因此任何早期 CPU 异常都会直接升级为 double fault / triple fault。
 - 单 CPU，没有 SMP、堆分配器、进程或调度器。
 - 依赖 BIOS 引导链，已在 QEMU 11.1.3（SeaBIOS）上验证。
-- BIOS 的 INT 13h 不能可靠地把数据读到 1MiB 以上（SeaBIOS 会把 `0xFFFF:0x0010` 归一化到物理 0），所以 loader 先读到 `0x10000`，进保护模式后再 `rep movsd` 到 `0x100000`。
+- 内核由 loader 用 ATA PIO 直接读到 `0x100000`，没有实模式暂存区，大小只受可用 RAM 和 4GiB direct map 限制；读盘用轮询而非中断，loader 不初始化 IDT/PIC。
+- loader 只探测 ATA 主通道（`0x1F0`）主盘，走 28 位 LBA；换控制器或从盘需要改 `bl.asm` 的端口和驱动选择。
 - loader 只加载内核二进制，不处理 `.bss`；目前 `.bss` 里只有内核栈，新增的 `.bss` 静态数据默认不会清零。
-- loader 的读盘预算固定为 128KiB（`bl.asm` 的 `RUST_SECTORS`，runtime 的 `kernel_sectors` 需同步）。debug 版用 large code model 后约 95KB。
 - panic handler 只打印信息后死循环。
 - **链接脚本必须显式处理所有 allocatable section**：只有 `.boot` 留在低地址，`.text`、`.rodata`、`.data`、`.bss` 都要放进 direct map。用 large code model 时 rustc 还会生成 `.ltext.*` / `.lrodata.*`，脚本里已一并收集；漏掉会变成低位 orphan section，进 Rust 后第一次执行/读字符串就 page fault。
 - 内核必须保持在 direct map（或任何 64 位可寻址区）内，且 `code-model=large` 不能去掉，否则 `core` 里的 32 位绝对重定位会超出范围。

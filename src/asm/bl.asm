@@ -6,27 +6,29 @@
 .equ CODE_SEG, 0x08          /* GDT selector: flat 32-bit code */
 .equ DATA_SEG, 0x10          /* GDT selector: flat 32-bit data */
 
-/* Flat address where the Rust image must end up. */
-.equ RUST_ORIGIN, 0x100000
-
-/* BIOS disk reads cannot reach above 1MiB reliably: some BIOSes (SeaBIOS)
- * normalize a 0xFFFF:0x0010 destination down to physical 0, so the image is
- * staged below 1MiB and copied up in protected mode. */
-.equ RUST_STAGE_ORIGIN, 0x10000
+/* Flat physical address where the Rust image must end up. */
+.equ KERNEL_ORIGIN, 0x100000
 
 /* LBA after the MBR (0) and the loader (LOADER_SECTOR_SIZE sectors). */
-.equ RUST_SECTOR_BASE, 5
+.equ KERNEL_LBA, 5
 
-/* Sectors reserved for the Rust image; the runner sizes the disk image to
- * match. shortcut: fixed 128KiB budget, raise when the kernel outgrows it. */
-.equ RUST_SECTORS, 256
+/* Sectors occupied by the kernel image. The runner computes it from the
+ * actual kernel size and passes it with --defsym, so the two cannot drift
+ * and there is no fixed budget to raise. */
+.ifndef KERNEL_SECTORS
+.equ KERNEL_SECTORS, 256
+.endif
 
-/* Sectors per INT 13h call; larger transfers are not reliable in all BIOSes.
- * GAS intel syntax treats '/' as a comment, so divisions are written as
- * shifts or factored constants. */
-.equ RUST_CHUNK, 64
-.equ RUST_CHUNKS, RUST_SECTORS >> 6          /* RUST_SECTORS / RUST_CHUNK */
-.equ RUST_CHUNK_SEGMENT, RUST_CHUNK * 32     /* (RUST_CHUNK * 512) / 16 */
+/* Primary ATA channel (I/O ports 0x1f0-0x1f7), master drive, 28-bit LBA.
+ * shortcut: only the primary master is probed; another controller or the
+ * slave drive needs a different base port / drive-select bit. */
+.equ ATA_DATA, 0x1f0
+.equ ATA_DRIVE, 0x1f6
+.equ ATA_STATUS, 0x1f7
+.equ ATA_CMD_READ, 0x20
+.equ ATA_BSY, 0x80
+.equ ATA_DRQ, 0x08
+.equ ATA_ERR, 0x01
 
 /* The MBR loads this image at 0x0000:0x7e00; the runner links it there. */
 
@@ -35,10 +37,8 @@
 
 bl_entry:
     cld
-    mov byte ptr [boot_drive], dl   /* BIOS passes the boot drive in DL */
     call print_banner
-    call enable_a20                 /* must precede the 1MiB copy */
-    call load_rust
+    call enable_a20                 /* the kernel and its page tables live >1MiB */
     call setup_gdt
     call enable_32bit_mode
 
@@ -65,46 +65,6 @@ print_banner:
     mov ax, (ATTRIBUTE << 8) | 0x4c    /* 'L' */
     stosw
     ret
-
-/* Read the Rust image into RUST_STAGE_ORIGIN in RUST_CHUNK-sector calls. */
-load_rust:
-    mov byte ptr [chunks_left], RUST_CHUNKS
-1:
-    mov si, offset rust_dap
-    mov dl, byte ptr [boot_drive]
-    mov ax, 0x4200
-    int 0x13
-    /* The BIOS may clobber the segment registers; restore them. MOV keeps
-       the flags, so the carry from INT 13h is still valid below. */
-    mov ax, 0
-    mov ds, ax
-    mov es, ax
-    jc load_error
-
-    /* Advance to the next LBA and staging segment for the next chunk. */
-    add dword ptr [rust_dap + 8], RUST_CHUNK
-    add word ptr [rust_dap + 6], RUST_CHUNK_SEGMENT
-    dec byte ptr [chunks_left]
-    jnz 1b
-    ret
-
-load_error:
-    mov si, offset error_msg
-1:
-    lodsb
-    test al, al
-    jz 2f
-    mov ah, 0x0e                /* teletype output */
-    xor bx, bx                  /* page 0 */
-    int 0x10
-    jmp 1b
-2:
-    cli
-    hlt
-    jmp 2b
-
-error_msg:
-    .asciz "Rust load error"
 
 /* shortcut: fast A20 via port 0x92; boards that lack it need the KBC method */
 enable_a20:
@@ -139,21 +99,6 @@ gdt_ptr:
     .word gdt_end - gdt - 1
     .long gdt
 
-.balign 4
-/* Disk address packet for reading the Rust image. */
-rust_dap:
-    .byte 16                    /* packet size */
-    .byte 0                     /* reserved */
-    .word RUST_CHUNK            /* sectors per call */
-    .word (RUST_STAGE_ORIGIN & 0xf)   /* destination offset */
-    .word (RUST_STAGE_ORIGIN >> 4)    /* destination segment */
-    .quad RUST_SECTOR_BASE      /* starting LBA */
-
-boot_drive:
-    .byte 0
-chunks_left:
-    .byte 0
-
 .code32
 code32_entry:
     mov ax, DATA_SEG
@@ -162,10 +107,94 @@ code32_entry:
     mov ss, ax
     mov esp, 0x7c00
 
-    /* Move the staged image to its linked address, then hand over. */
+    /* Read the kernel straight into its linked physical address.  There is
+     * no real-mode staging area, so the image size is bounded by RAM (and
+     * the 4GiB direct map), not by the 1MiB real-mode address space. */
     cld
-    mov esi, RUST_STAGE_ORIGIN
-    mov edi, RUST_ORIGIN
-    mov ecx, RUST_SECTORS * 128      /* bytes / 4 */
-    rep movsd
-    jmp RUST_ORIGIN
+    mov esi, KERNEL_LBA
+    mov edi, KERNEL_ORIGIN
+    mov ebx, KERNEL_SECTORS
+.Lload_sector:
+    call ata_read_sector            /* EDI advances by 512 via rep insw */
+    inc esi
+    dec ebx
+    jnz .Lload_sector
+
+    jmp KERNEL_ORIGIN
+
+/* Wait until the drive clears BSY.  Times out instead of hanging when no
+ * drive answers on the bus. */
+ata_wait_busy:
+    mov dx, ATA_STATUS
+    mov ecx, 0x100000
+.Lwait:
+    in al, dx
+    test al, ATA_BSY
+    jz .Ldone
+    dec ecx
+    jnz .Lwait
+    jmp ata_error
+.Ldone:
+    ret
+
+/* Read one 512-byte sector from LBA ESI into ES:EDI.  EDI is advanced by
+ * 512; ESI and EBX are preserved. */
+ata_read_sector:
+    call ata_wait_busy
+
+    mov eax, esi
+    shr eax, 24
+    or al, 0xe0                 /* 1110_xxxx: master, LBA mode, LBA27-24 */
+    mov dx, ATA_DRIVE
+    out dx, al
+
+    /* Give the drive 400ns to update its status after the drive select. */
+    mov dx, ATA_STATUS
+    in al, dx
+    in al, dx
+    in al, dx
+    in al, dx
+
+    call ata_wait_busy
+    mov dx, 0x1f2
+    mov al, 1                   /* one sector per command */
+    out dx, al
+    mov eax, esi
+    mov dx, 0x1f3
+    out dx, al                  /* LBA 7-0 */
+    mov dx, 0x1f4
+    shr eax, 8
+    out dx, al                  /* LBA 15-8 */
+    mov dx, 0x1f5
+    shr eax, 8
+    out dx, al                  /* LBA 23-16 */
+    mov dx, ATA_STATUS
+    mov al, ATA_CMD_READ
+    out dx, al
+
+    /* Poll for DRQ; BSY also covers the 400ns after the command. */
+    mov ecx, 0x100000
+.Lpoll:
+    in al, dx
+    test al, ATA_BSY
+    jnz .Lnext
+    test al, ATA_ERR
+    jnz ata_error
+    test al, ATA_DRQ
+    jnz .Lready
+.Lnext:
+    dec ecx
+    jnz .Lpoll
+    jmp ata_error
+.Lready:
+    mov dx, ATA_DATA
+    mov ecx, 256                /* 256 words = 512 bytes */
+    rep insw
+    ret
+
+ata_error:
+    mov word ptr [0xB8000], 0x0745  /* 'E': the drive never became ready */
+.Lhalt:
+    cli
+    hlt
+    jmp .Lhalt

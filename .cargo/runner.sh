@@ -17,10 +17,9 @@ shift
 }
 
 # Sizes/addresses below must agree with LOADER_SECTOR_SIZE in mbr.asm and
-# RUST_SECTOR_BASE/RUST_SECTORS in bl.asm.
+# KERNEL_LBA in bl.asm.
 loader_sectors=4
 kernel_lba=5
-kernel_sectors=256
 
 # Binutils prefix: x86_64-elf-* cross tools by default, or the native
 # as/ld/objcopy on an x86_64 host. Override with PREFIX=<prefix>.
@@ -38,12 +37,21 @@ mkdir -p build/boot
     -o build/boot/mbr.elf build/boot/mbr.o
 "${PREFIX}objcopy" -O binary -j .text build/boot/mbr.elf build/boot/mbr.bin
 
-"${PREFIX}as" --32 src/asm/bl.asm -o build/boot/bl.o
+# The loader gets the kernel's sector count from the actual image size, so
+# the two cannot drift and there is no fixed kernel budget to raise.
+"${PREFIX}objcopy" -O binary "$kernel" build/boot/kernel.bin
+kernel_bytes=$(wc -c < build/boot/kernel.bin | tr -d ' ')
+kernel_sectors=$(( (kernel_bytes + 511) / 512 ))
+[ "$kernel_sectors" -ge 1 ] || {
+    echo "kernel image is empty" >&2
+    exit 1
+}
+
+"${PREFIX}as" --32 --defsym KERNEL_SECTORS="$kernel_sectors" \
+    src/asm/bl.asm -o build/boot/bl.o
 "${PREFIX}ld" -m elf_i386 -Ttext 0x7e00 -e bl_entry \
     -o build/boot/bl.elf build/boot/bl.o
 "${PREFIX}objcopy" -O binary -j .text build/boot/bl.elf build/boot/bl.bin
-
-"${PREFIX}objcopy" -O binary "$kernel" build/boot/kernel.bin
 
 # Fail loudly instead of hanging when a stage outgrew its reserved sectors.
 fits() {
@@ -55,7 +63,6 @@ fits() {
 }
 fits build/boot/mbr.bin 512
 fits build/boot/bl.bin $((loader_sectors * 512))
-fits build/boot/kernel.bin $((kernel_sectors * 512))
 
 # Raw image: zero the reserved sectors, then write each stage at its LBA.
 img=build/oslearning.img
