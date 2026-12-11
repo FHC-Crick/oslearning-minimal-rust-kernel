@@ -5,6 +5,7 @@
 ## 当前功能
 
 - 自建两级引导：MBR 读入二级 loader，loader 在 32 位保护模式下用 ATA PIO 把内核直接读到 `0x100000`，构建原始磁盘映像
+- loader 在实模式用 INT 15h `AX=E820h` 获取完整物理内存布局（每条 `base/len/type/ACPI flags`），写入长度前缀的 `boot_info`，由内核解析并打印
 - 32 位入口 → 开启 PAE/LME → 进入 64 位长模式
 - 自建 4 页页表：
   - `0xFFFF800000000000` 起 4GiB direct map，内核 `.text/.rodata/.data/.bss` 也链接在这段映射里
@@ -21,9 +22,20 @@
 ```text
 Hello world from serial!
 Entering `main()` ...
+E820 memory map (7 entries):
+  [0x0000000000000000 - 0x000000000009fc00) type 1
+  [0x000000000009fc00 - 0x00000000000a0000) type 2
+  [0x00000000000f0000 - 0x0000000000100000) type 2
+  [0x0000000000100000 - 0x000000001ffe0000) type 1
+  [0x000000001ffe0000 - 0x0000000020000000) type 2
+  [0x00000000fffc0000 - 0x0000000100000000) type 2
+  [0x000000fd00000000 - 0x0000010000000000) type 2
+Usable memory: 523775 KiB (511 MiB)
 Hello world is back!
 Entering Rust and return successfully, halting.
 ```
+
+type 1 为可用 RAM，type 2 为保留区域；内核会跳过 ACPI 3.0 忽略项和结束标记。
 
 VGA 文本模式前两行：
 
@@ -77,7 +89,7 @@ cargo run -- -display none
 ## 启动流程
 
 1. BIOS 把 MBR 载入 `0x7c00`；`mbr.asm` 用 INT 13h LBA 扩展把 `bl.asm`（4 个扇区）读到 `0x7e00` 并跳转。
-2. `bl.asm` 清屏画 "BL"，开 A20，进入 32 位保护模式，然后用 ATA PIO（主通道 `0x1F0`、28 位 LBA、轮询）把内核逐扇区直接读到 `0x100000` 并跳转。
+2. `bl.asm` 先在实模式用 INT 15h `AX=E820h` 把物理内存布局写入 `boot_info`（loader `.bss` 里的 2KiB 长度前缀区），然后清屏画 "BL"，开 A20，进入 32 位保护模式，用 ATA PIO（主通道 `0x1F0`、28 位 LBA、轮询）把内核逐扇区直接读到 `0x100000` 并跳转。
 3. `src/asm/startup.asm` 的 32 位入口切换临时栈，清屏并画第一行 banner。
 4. 在 `.boot.bss` 中构建页表：direct map（`PML4[0]` 临时复用它的 PDPT 作为 identity map）和带 guard page 的栈。
 5. 加载 GDT，打开 PAE、`EFER.LME` 和 `CR0.PG`，然后远跳转到低地址的 64 位 trampoline。
