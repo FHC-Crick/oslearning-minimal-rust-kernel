@@ -147,6 +147,11 @@ long_mode_entry:
      * away; the low physical stack below would no longer be mapped. */
     mov rsp, qword ptr [rip + stack_top_virt_ptr]
 
+    /* The 32-bit path loaded GDTR with the GDT's physical base, which is
+     * only reachable through the identity map.  Point it at the direct-map
+     * alias: interrupt delivery re-reads the GDT through that base. */
+    lgdt [rip + gdtr64]
+
     /* Drop the temporary identity map.  Only the trampoline used it. */
     call drop_temp_identities_map
     call print_banner_64
@@ -286,6 +291,14 @@ return_from_rust_msg:
 .align 8
 stack_top_virt_ptr:
     .quad stack_top_virt
+
+/* Long-mode GDTR: same GDT descriptors, base moved to the direct-map alias
+ * that survives dropping the identity map.  The literal must match
+ * HIGH_BASE in linker.ld. */
+.align 8
+gdtr64:
+    .word gdt_end - gdt - 1
+    .quad gdt + 0xFFFF800000000000
 
 /* Four page-table pages, contiguous and page aligned. */
 .section .boot.bss, "aw", @nobits
