@@ -20,9 +20,22 @@
 .endif
 
 /* Boot information handed to the kernel.  The loader reserves this many
- * bytes after its code and writes a length-prefixed blob: byte 0 is the
- * number of valid payload bytes that follow it.  Parsing belongs to Rust. */
-.equ BOOT_INFO_SIZE, 512
+ * bytes after its code and writes a length-prefixed blob:
+ *   [0..1] u16 payload length, [2] u8 E820 entry count, [3] reserved,
+ *   [4..] entries.  The reserved byte keeps the records 4-byte aligned, as
+ * some BIOSes write the E820 output with aligned stores.
+ * Each entry is the 24-byte INT 15h AX=E820h record (base, length, type,
+ * ACPI attributes).  This lives in .bss, so growing it costs RAM, not
+ * loader sectors.  Parsing belongs to Rust. */
+.equ BOOT_INFO_SIZE, 2048
+.equ E820_ENTRY_SIZE, 24
+.equ BOOT_INFO_HEADER, 4
+/* 85 * 24 + 4 = 2044 <= 2048.  GAS has no integer division in .equ, so the
+ * product below is the guard that keeps this in step with BOOT_INFO_SIZE. */
+.equ E820_MAX_ENTRIES, 85
+.if E820_MAX_ENTRIES * E820_ENTRY_SIZE + BOOT_INFO_HEADER > BOOT_INFO_SIZE
+.error "E820 entries do not fit in BOOT_INFO_SIZE"
+.endif
 
 /* Primary ATA channel (I/O ports 0x1f0-0x1f7), master drive, 28-bit LBA.
  * shortcut: only the primary master is probed; another controller or the
@@ -54,39 +67,62 @@ bl_entry:
     .long code32_entry
     .word CODE_SEG
 
-/* Query the system memory size with INT 15h AX=E801h and save the raw
- * result in boot_info.  Payload layout: [0] flags (bit 0 = CF), then AX,
- * BX, CX and DX as little-endian u16.  Rust turns this into a size. */
+/* Query the full physical memory map with INT 15h AX=E820h and store the
+ * 24-byte records in boot_info.  The BIOS may clobber segment registers,
+ * so DS/ES are reloaded after every call.  The write cursor is derived
+ * from the entry count instead of trusting DI to survive the call. */
 query_memory:
     xor ax, ax
     mov ds, ax
     mov es, ax
-    mov ax, 0xe801
-    int 0x15
-    pushf
-    push ax
-    push bx
-    push cx
-    push dx
 
-    /* The BIOS may clobber the segment registers; restore them before
-       storing into boot_info in the zero-based data segment. */
+    /* Clear the area so unused bytes and short (20-byte) records come out
+       zero-filled. */
+    mov di, offset boot_info
+    mov cx, BOOT_INFO_SIZE
+    xor al, al
+    rep stosb
+
+    xor ebx, ebx                    /* continuation value: 0 starts the walk */
+.Le820_next:
+    cmp byte ptr [boot_info + 2], E820_MAX_ENTRIES
+    jae .Le820_done
+
+    movzx ax, byte ptr [boot_info + 2]
+    imul ax, ax, E820_ENTRY_SIZE
+    mov di, offset boot_info + BOOT_INFO_HEADER
+    add di, ax                      /* ES:DI = next free entry */
+
+    mov eax, 0xe820
+    mov edx, 0x534d4150             /* 'SMAP' */
+    mov ecx, E820_ENTRY_SIZE
+    int 0x15
+
+    /* Save the results before touching the segments again. */
+    pushf
+    push eax
+    push ebx
     xor ax, ax
     mov ds, ax
     mov es, ax
+    pop ebx
+    pop eax
+    popf
 
-    pop dx
-    mov word ptr [boot_info + 8], dx
-    pop cx
-    mov word ptr [boot_info + 6], cx
-    pop bx
-    mov word ptr [boot_info + 4], bx
-    pop ax
-    mov word ptr [boot_info + 2], ax
-    pop ax
-    and al, 1
-    mov byte ptr [boot_info + 1], al
-    mov byte ptr [boot_info], 9
+    jc .Le820_done                  /* CF: end of map or unsupported */
+    cmp eax, 0x534d4150             /* EAX must echo 'SMAP' on success */
+    jne .Le820_done
+
+    inc byte ptr [boot_info + 2]
+    test ebx, ebx
+    jnz .Le820_next
+
+.Le820_done:
+    /* Payload length = header + one record per valid entry. */
+    movzx ax, byte ptr [boot_info + 2]
+    imul ax, ax, E820_ENTRY_SIZE
+    add ax, BOOT_INFO_HEADER
+    mov word ptr [boot_info], ax
     ret
 
 print_banner:
