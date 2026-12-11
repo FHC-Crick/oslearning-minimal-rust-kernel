@@ -19,6 +19,11 @@
 .equ KERNEL_SECTORS, 256
 .endif
 
+/* Boot information handed to the kernel.  The loader reserves this many
+ * bytes after its code and writes a length-prefixed blob: byte 0 is the
+ * number of valid payload bytes that follow it.  Parsing belongs to Rust. */
+.equ BOOT_INFO_SIZE, 512
+
 /* Primary ATA channel (I/O ports 0x1f0-0x1f7), master drive, 28-bit LBA.
  * shortcut: only the primary master is probed; another controller or the
  * slave drive needs a different base port / drive-select bit. */
@@ -37,6 +42,7 @@
 
 bl_entry:
     cld
+    call query_memory               /* must run while still in real mode */
     call print_banner
     call enable_a20                 /* the kernel and its page tables live >1MiB */
     call setup_gdt
@@ -47,6 +53,41 @@ bl_entry:
     .byte 0x66, 0xea            /* ljmp dword ptr CODE_SEG:code32_entry */
     .long code32_entry
     .word CODE_SEG
+
+/* Query the system memory size with INT 15h AX=E801h and save the raw
+ * result in boot_info.  Payload layout: [0] flags (bit 0 = CF), then AX,
+ * BX, CX and DX as little-endian u16.  Rust turns this into a size. */
+query_memory:
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ax, 0xe801
+    int 0x15
+    pushf
+    push ax
+    push bx
+    push cx
+    push dx
+
+    /* The BIOS may clobber the segment registers; restore them before
+       storing into boot_info in the zero-based data segment. */
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+
+    pop dx
+    mov word ptr [boot_info + 8], dx
+    pop cx
+    mov word ptr [boot_info + 6], cx
+    pop bx
+    mov word ptr [boot_info + 4], bx
+    pop ax
+    mov word ptr [boot_info + 2], ax
+    pop ax
+    and al, 1
+    mov byte ptr [boot_info + 1], al
+    mov byte ptr [boot_info], 9
+    ret
 
 print_banner:
     mov ax, VIDEO_SEGMENT
@@ -120,6 +161,8 @@ code32_entry:
     dec ebx
     jnz .Lload_sector
 
+    /* Hand the boot info physical address to the kernel in EBX. */
+    mov ebx, offset boot_info
     jmp KERNEL_ORIGIN
 
 /* Wait until the drive clears BSY.  Times out instead of hanging when no
@@ -198,3 +241,10 @@ ata_error:
     cli
     hlt
     jmp .Lhalt
+
+/* Boot information area reserved for the kernel.  It sits after the loader
+ * text; the loader writes every byte the kernel later reads. */
+.section .bss
+.balign 16
+boot_info:
+    .skip BOOT_INFO_SIZE
